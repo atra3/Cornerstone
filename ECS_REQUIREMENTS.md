@@ -24,7 +24,7 @@ The ECS must build as a standalone library on stable Rust for Windows x86-64. Co
 
 ## Compatibility check
 
-See the [proposed Rust interface and runnable room example](ECS_EXAMPLES.md).
+See [how Cornerstone would use the proposed ECS](ECS_EXAMPLES.md).
 
 | Entity | Dense components |
 | --- | --- |

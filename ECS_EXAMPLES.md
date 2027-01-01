@@ -1,26 +1,28 @@
-# Using Cornerstone’s ECS
+# Using the proposed ECS in Cornerstone
 
-These Rust sketches show how engine code would use our proposed standalone `ecs` crate. The API is still being designed. The examples follow the actor, projectile and wall from the [compatibility check](ECS_REQUIREMENTS.md#compatibility-check).
+Gameplay reads one `Position(Vec3)` at a time. Movement borrows the same positions as three writable slices. Collision reads those slices alongside the colliders.
 
-| Gameplay task | Proposed API |
+These Rust sketches follow the [actor, projectile and wall](ECS_REQUIREMENTS.md#compatibility-check) through one fixed tick. The standalone `ecs` API and derive syntax are proposed. The [Cornerstone math operations](crates/math/src/columns.rs) already exist.
+
+| Task | Access |
 | --- | --- |
-| Read one actor's position | `world.get::<Position>(actor)?` |
-| Update health and poison together | `world.query_mut::<(&mut Health, &mut Poison)>().rows()` |
-| Borrow movement columns in bulk | `world.query_mut::<(&mut Position, &Velocity)>().ranges()` |
+| Steer one actor | `world.read::<Position>(id)?` and `world.set(id, Velocity(v))?` |
+| Integrate positions using velocity | `world.query::<(&mut Position, &Velocity)>()?.batches(…)` |
+| Apply poison to eligible entities | `world.query::<(&mut Health, &mut Poison)>()?.each(…)` |
 
-## 1. Spawn the room
+## Spawn the room
 
 ```rust
-use cornerstone_math::{Columns, ColumnsMut, Vec3, Vector};
+use cornerstone_math::{Vec3, Vector};
 use ecs::{AccessError, Component, World};
 
 #[derive(Component)]
-#[component(soa)]
-struct Position([f32; 3]);
+#[component(soa(f32, 3))]
+struct Position(Vec3);
 
 #[derive(Component)]
-#[component(soa)]
-struct Velocity([f32; 3]);
+#[component(soa(f32, 3))]
+struct Velocity(Vec3);
 
 #[derive(Component)]
 struct Collider {
@@ -35,64 +37,78 @@ struct Poison {
 
 let mut world = World::new();
 let actor = world.spawn((
-    Position([1., 0., 2.]),
-    Velocity([60., 0., -30.]),
+    Position(Vector([1., 0., 2.])),
+    Velocity(Vector([60., 0., -30.])),
     Collider { radius: 0.5 },
 ));
-let projectile = world.spawn((Position([0., 1., 0.]), Velocity([0., 30., -120.])));
-let wall = world.spawn((Position([4., 0., -3.]), Collider { radius: 2. }));
+let projectile = world.spawn((
+    Position(Vec3::Y),
+    Velocity(Vector([0., 30., -120.])),
+));
+let wall = world.spawn((Position(Vector([4., 0., -3.])), Collider { radius: 2. }));
 
 world.insert(actor, Poison { ticks_left: 1 })?;
 ```
 
-The array specifies the field count at compile time. In a table of *n* entities, `Position` owns three scalar columns of length *n*, in XYZ order. They share one component identity and move together. `Velocity` has its own independent triple. A caller cannot remove just X.
+Each distinct set of dense component types gets a table. Ordinary components such as `Collider` default to dense storage. Adding or removing sparse `Poison` leaves the actor's table and row unchanged.
 
-Ordinary components such as `Collider` default to dense storage. Only dense component types determine the table. Adding or removing `Poison` leaves the actor in the same table.
-
-## 2. Integrate position and velocity
-
-Resolve movement modifiers into velocity before this pass, as in the [fixed update order](TECHNICAL_PLAN.md#simulation-and-gameplay). The common movement query can then stay dense.
-
-```rust
-fn integrate(world: &mut World, dt: f32) {
-    let movers = world.query_mut::<(&mut Position, &Velocity)>();
-    for (_ids, (position, velocity)) in movers.ranges() {
-        let p: ColumnsMut<'_, f32, 3> = Vector(position);
-        let v: Columns<'_, f32, 3> = Vector(velocity);
-        p.add_scaled(v, dt);
-    }
-}
-
-integrate(&mut world, 1. / 60.);
-```
-
-Each iteration borrows `&[Entity]`, `[&mut [f32]; 3]` and `[&[f32]; 3]` together. `Vector` wraps the slice references directly. The [existing math kernel](crates/math/src/columns.rs) handles SIMD dispatch and tails without a copy or transpose.
-
-`ranges()` visits every matching entity exactly once across zero or more contiguous ranges. Within a range, every slice has the same length and row *i* belongs to `ids[i]`. The actor and projectile can come from different tables. An empty query runs the loop zero times.
-
-## 3. Read the updated colliders
-
-```rust
-let solids = world.query::<(&Position, &Collider)>();
-for (ids, (position, shapes)) in solids.ranges() {
-    let centers: Columns<'_, f32, 3> = Vector(position);
-    for (row, &id) in ids.iter().enumerate() {
-        collision.add_sphere(id, centers.get_vector(row), shapes[row].radius);
-    }
-}
-```
-
-The engine's collision system gets the updated actor and the stationary wall. Each range pairs the XYZ columns with a `&[Collider]` slice in the same row order. Across passes, use IDs to identify entities because the order and range boundaries can change.
-
-| Entity | Movement | Position after one tick | Collision |
+| Entity | Dense components | Movement | Collision |
 | --- | --- | --- | --- |
-| Actor | Yes | `[2., 0., 1.5]` | Radius 0.5 |
-| Projectile | Yes | `[0., 1.5, -2.]` | Absent |
-| Wall | No | `[4., 0., -3.]` | Radius 2 |
+| Actor | Position, velocity, collider | Read velocity, update position | Read position and collider |
+| Projectile | Position, velocity | Read velocity, update position | Skip |
+| Wall | Position, collider | Skip | Read position and collider |
 
-## 4. Apply a sparse status and defer removal
+Every column in a table shares one entity order. For *n* positions, `soa(f32, 3)` gives three `f32` columns of length *n* in XYZ order. The field count is fixed at compile time. The row count changes as entities enter and leave the table.
 
-Give the actor health and apply one tick of poison. The query borrows dense `Health` and sparse `Poison` together. It checks for a collider and excludes immune entities without borrowing either filter component.
+`Position` and `Velocity` can be added or removed independently. Each has one component identity and its three fields always move together. Cornerstone converts between `Vec3` and `[f32; 3]` for individual values, keeping the ECS independent of Cornerstone.
+
+## Move the actor and projectile
+
+Cornerstone resolves movement modifiers into velocity before [integration](TECHNICAL_PLAN.md#simulation-and-gameplay). The query selects the components and their access modes. `batches` lends the system a contiguous range at a time.
+
+```rust
+fn integrate(world: &mut World, dt: f32) -> Result<(), AccessError> {
+    world
+        .query::<(&mut Position, &Velocity)>()?
+        .batches(|_, position, velocity| {
+            Vector(position).add_scaled(Vector(velocity), dt);
+        });
+    Ok(())
+}
+
+integrate(&mut world, 1. / 60.)?;
+```
+
+The callback receives `&[Entity]`, `[&mut [f32]; 3]` and `[&[f32]; 3]` together. Movement ignores the IDs. Wrapping the two arrays of slice references in `Vector` gives the math kernel its `ColumnsMut` and `Columns` directly, without copying or transposing coordinates.
+
+A query can yield several batches. Each matching entity appears exactly once. An empty query makes no calls. Within a batch, every slice has the same length and row `i` belongs to `ids[i]`.
+
+## Read the updated actor and the stationary wall
+
+The actor matches both queries. The second pass reads its updated position from the same table and picks up the wall from another table. Here `collision` is Cornerstone's collision system.
+
+```rust
+world
+    .query::<(&Position, &Collider)>()?
+    .batches(|ids, position, colliders| {
+        let centers = Vector(position);
+        for (row, &id) in ids.iter().enumerate() {
+            collision.add_sphere(id, centers.get_vector(row), colliders[row].radius);
+        }
+    });
+```
+
+Each batch pairs `[&[f32]; 3]` with `&[Collider]`. Use the entity ID to identify a sphere across passes because the query order and batch boundaries can change.
+
+| Entity | Position after one tick | Sphere radius |
+| --- | --- | --- |
+| Actor | `[2., 0., 1.5]` | 0.5 |
+| Projectile | `[0., 1.5, -2.]` | No collider |
+| Wall | `[4., 0., -3.]` | 2.0 |
+
+## Apply poison and defer its removal
+
+Adding dense `Health` moves the actor to a new table. Its ID stays valid and still identifies its sparse `Poison`. Use `each` to join the two components, require a collider and skip immune entities.
 
 ```rust
 #[derive(Component)]
@@ -107,55 +123,61 @@ struct Immune;
 world.insert(actor, Health { hp: 10 })?;
 
 let mut expired = Vec::new();
-for (id, (health, poison)) in world
-    .query_mut::<(&mut Health, &mut Poison)>()
+world
+    .query::<(&mut Health, &mut Poison)>()?
     .with::<Collider>()
     .without::<Immune>()
-    .rows()
-{
-    if poison.ticks_left > 0 {
-        health.hp = health.hp.saturating_sub(1);
-        poison.ticks_left -= 1;
-    }
-    if poison.ticks_left == 0 {
-        expired.push(id);
-    }
-}
+    .each(|id, health, poison| {
+        if poison.ticks_left > 0 {
+            health.hp = health.hp.saturating_sub(1);
+            poison.ticks_left -= 1;
+        }
+        if poison.ticks_left == 0 {
+            expired.push(id);
+        }
+    });
 
-// Cornerstone's structural change phase, after the query borrow ends.
+// Cornerstone applies queued structural changes after the query ends.
 for id in expired {
     world.remove::<Poison>(id)?;
 }
-assert_eq!(world.get::<Health>(actor)?.hp, 9);
+assert_eq!(world.read::<Health>(actor)?.hp, 9);
 ```
 
-`query` takes `&World` for reads and `query_mut` takes `&mut World` for writes. Query construction rejects conflicting access such as `(&mut Health, &Health)` before yielding any references. Structural edits require `&mut World`, so they cannot invalidate a live view. Sparse terms or filters use `rows()` to preserve every filter even when the matches have gaps.
+`each` visits matching entities individually. Sparse components and sparse filters can leave gaps in a table, so `batches` is available only when all requested components and filters are dense.
 
-## 5. Edit by ID and handle a stale target
+Query construction rejects conflicting access such as `(&mut Health, &Health)` before lending any views. Borrowed slices and references cannot escape the callback. Structural changes require exclusive world access, so the engine queues IDs while the query runs.
+
+## Steer, stop and resume by ID
+
+A single read of a split component gathers one value. An ordinary component such as `Health` yields a shared reference. Here the actor aims to cover the displacement to the projectile in one second.
 
 ```rust
-// Steer the actor toward the projectile's current position.
-let Position(here) = world.get::<Position>(actor)?;
-let Position(target) = world.get::<Position>(projectile)?;
-let delta = Vec3::from(target).sub(Vec3::from(here));
-world.insert(actor, Velocity(delta.0))?;
+let Position(here) = world.read::<Position>(actor)?;
+let Position(target) = world.read::<Position>(projectile)?;
+world.set(actor, Velocity(target.sub(here)))?;
 
-// Stop and resume. A dense table move preserves the entity and its position.
 let saved = world.remove::<Velocity>(actor)?;
 assert!(matches!(
-    world.get::<Velocity>(actor),
+    world.read::<Velocity>(actor),
     Err(AccessError::MissingComponent)
 ));
-assert_eq!(world.get::<Position>(actor)?.0, here);
+assert_eq!(world.read::<Position>(actor)?.0, here);
 world.insert(actor, saved)?;
+```
 
+`set` updates an existing component in place. `remove` returns the whole value. Without velocity, the actor drops out of movement but still participates in collision. `insert` restores velocity, and the same actor ID matches both queries again.
+
+## Reject a despawned target
+
+```rust
 world.despawn(projectile)?;
-let next = world.spawn((Position([0., 1., 0.]),));
-assert_ne!(projectile, next);
+let next = world.spawn((Position(Vec3::Y),));
+assert_ne!(next, projectile);
 assert!(matches!(
-    world.get::<Position>(projectile),
+    world.read::<Position>(projectile),
     Err(AccessError::StaleEntity)
 ));
 ```
 
-`get` returns a shared reference for ordinary components and a single value for a split component. `insert` adds or replaces a whole component. `remove` returns the previous value. A missing component on a live entity yields `MissingComponent`. A despawned ID yields `StaleEntity` even if the allocator reuses its slot. Keep generational IDs across ticks and borrow fresh views for each pass.
+Reading velocity from the live actor while stopped returns `MissingComponent`. Reading any component through the despawned projectile's ID returns `StaleEntity`. Even if the allocator reuses the slot, the new entity has a different generation.

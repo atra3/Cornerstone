@@ -1,8 +1,8 @@
-# Using the proposed ECS in Cornerstone
+# Using the ECS in Cornerstone
 
 Gameplay reads one `Position(Vec3)` at a time. Movement borrows the same positions as three writable slices. Collision reads those slices alongside the colliders.
 
-These Rust sketches follow the [actor, projectile and wall](ECS_REQUIREMENTS.md#compatibility-check) through one fixed tick. The standalone `ecs` API and derive syntax are proposed. The [Cornerstone math operations](crates/math/src/columns.rs) already exist.
+These Rust sketches follow the [actor, projectile and wall](ECS_REQUIREMENTS.md#compatibility-check) through one fixed tick. The [standalone ECS](crates/ecs) implements the API and derives shown here. The [Cornerstone math operations](crates/math/src/columns.rs) already exist.
 
 | Task | Access |
 | --- | --- |

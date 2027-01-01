@@ -1,0 +1,13 @@
+[package]
+name = "cornerstone-ecs-bench"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+# Keep the Bevy experiment and its dependencies outside the engine workspace.
+[workspace]
+
+[dependencies]
+cornerstone-math = { path = "../../crates/math" }
+bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25", features = ["derive"] }

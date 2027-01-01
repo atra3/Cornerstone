@@ -1,0 +1,17 @@
+[package]
+name = "cornerstone-math"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["simd"]
+simd = []
+
+[[bench]]
+name = "transforms"
+harness = false
+
+[[bench]]
+name = "populations"
+harness = false

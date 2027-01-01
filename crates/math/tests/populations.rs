@@ -226,3 +226,41 @@ fn dispatch_uses_the_widest_supported_backend() {
     let expected = Backend::Scalar;
     assert_eq!(Backend::best(), expected);
 }
+
+#[test]
+fn overlap_snapshot_and_fused_step_match_scalar_including_tails() {
+    for n in 0..=67 {
+        let x: Vec<_> = (0..n).map(|i| i as f32 * 0.5 - 7.).collect();
+        let y: Vec<_> = (0..n).map(|i| (i % 3) as f32).collect();
+        let z = vec![2.; n];
+        let r: Vec<_> = (0..n).map(|i| 0.25 * (i % 5) as f32).collect();
+        let w: Vec<_> = (0..n)
+            .map(|i| f32::from_bits([0, 0x80000000, 0x7fc12345, 0xffffffff][i % 4]))
+            .collect();
+        let mut out = vec![[0.; 4]; n];
+        Vector([x.as_slice(), &y, &z, &w]).interleave_into(&mut out);
+        for i in 0..n {
+            assert_eq!(
+                out[i].map(f32::to_bits),
+                [x[i], y[i], z[i], w[i]].map(f32::to_bits)
+            );
+        }
+        let hits = Vector([x.as_slice(), &y, &z]).count_overlaps(&r, Vector([1., 0., 2.]), 3.);
+        let expected = (0..n)
+            .filter(|&i| (x[i] - 1.).powi(2) + y[i].powi(2) <= (r[i] + 3.).powi(2))
+            .count();
+        assert_eq!(hits, expected);
+        let mut p = Vector([x.clone(), y.clone(), z.clone()]);
+        let mut v = Vector([vec![1.; n], vec![-2.; n], vec![3.; n]]);
+        let acceleration = Vector([0., -9.8125, 0.25]);
+        p.columns_mut()
+            .integrate(v.columns_mut(), acceleration, 0.9, 0.125);
+        for (axis, src) in [x, y, z].iter().enumerate() {
+            let speed = ([1., -2., 3.][axis] + acceleration[axis] * 0.125) * 0.9;
+            for (i, &initial) in src.iter().enumerate() {
+                assert_eq!(v[axis][i], speed);
+                assert_eq!(p[axis][i], initial + speed * 0.125);
+            }
+        }
+    }
+}

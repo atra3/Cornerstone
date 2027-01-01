@@ -140,3 +140,63 @@ macro_rules! populations {
 }
 populations!(f32, run_f32);
 populations!(f64, run_f64);
+
+impl Columns<'_, f32, 4> {
+    /// Transpose four scalar columns into interleaved records. Preserves
+    /// every bit, including NaN payloads and signed zeros.
+    pub fn interleave_into(self, out: &mut [[f32; 4]]) {
+        let n = self.checked_len();
+        assert_eq!(n, out.len(), "different output length");
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        let start = 0;
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let start = crate::simd::transpose4(self, out);
+        for (i, row) in out.iter_mut().enumerate().skip(start) {
+            *row = self.0.map(|axis| axis[i]);
+        }
+    }
+}
+
+impl ColumnsMut<'_, f32, 3> {
+    /// Semi-implicit Euler step with a uniform acceleration and per-step
+    /// velocity retention. Update velocity and position in one traversal.
+    pub fn integrate(
+        self,
+        velocity: ColumnsMut<'_, f32, 3>,
+        acceleration: Vector<f32, 3>,
+        retention: f32,
+        dt: f32,
+    ) {
+        assert_eq!(
+            self.columns().checked_len(),
+            velocity.columns().checked_len()
+        );
+        for ((p, v), a) in self.0.into_iter().zip(velocity.0).zip(acceleration.0) {
+            let delta = a * dt;
+            for (p, v) in p.iter_mut().zip(v) {
+                *v = (*v + delta) * retention;
+                *p += *v * dt;
+            }
+        }
+    }
+}
+
+impl Columns<'_, f32, 3> {
+    /// Count spheres touching or intersecting a query sphere. Radii must
+    /// be non-negative. Checks column lengths before evaluating the query.
+    pub fn count_overlaps(self, radii: &[f32], center: Vector<f32, 3>, radius: f32) -> usize {
+        let n = self.checked_len();
+        assert_eq!(n, radii.len());
+        let (start, hits) = crate::simd::sphere_hits(self, radii, center, radius);
+        let Vector([x, y, z]) = self;
+        hits + (start..n)
+            .filter(|&i| {
+                let dx = x[i] - center[0];
+                let dy = y[i] - center[1];
+                let dz = z[i] - center[2];
+                let r = radii[i] + radius;
+                dx * dx + dy * dy + dz * dz <= r * r
+            })
+            .count()
+    }
+}

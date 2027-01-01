@@ -319,3 +319,71 @@ pub(crate) fn shader_columns(matrix: &crate::Mat4) -> [[f32; 4]; 4] {
         })
     }
 }
+
+// SSE2 is part of the x86-64 baseline. The 4x4 transpose produces four
+// complete output records without an intermediate population.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) fn transpose4(Vector(cols): Columns<'_, f32, 4>, out: &mut [[f32; 4]]) -> usize {
+    use core::arch::x86_64::*;
+    let cols = cols.map(|col| col.as_chunks::<4>().0);
+    let groups = out.as_chunks_mut::<4>().0;
+    for (i, dst) in groups.iter_mut().enumerate() {
+        // SAFETY: every load and store uses one complete array of four
+        // f32s. The output is exclusively borrowed and unaligned stores work.
+        unsafe {
+            let [mut a, mut b, mut c, mut d] = cols.map(|axis| _mm_loadu_ps(axis[i].as_ptr()));
+            _MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
+            for (row, reg) in dst.iter_mut().zip([a, b, c, d]) {
+                _mm_storeu_ps(row.as_mut_ptr(), reg);
+            }
+        }
+    }
+    groups.len() * 4
+}
+
+pub(crate) fn sphere_hits(
+    points: Columns<'_, f32, 3>,
+    radii: &[f32],
+    center: Vector<f32, 3>,
+    radius: f32,
+) -> (usize, usize) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if radii.len() >= 8
+        && std::is_x86_feature_detected!("avx")
+        && std::is_x86_feature_detected!("popcnt")
+    {
+        // SAFETY: both target features were detected above.
+        return unsafe { sphere_hits_avx(points, radii, center, radius) };
+    }
+    let _ = (points, radii, center, radius);
+    (0, 0)
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,popcnt")]
+fn sphere_hits_avx(
+    Vector(cols): Columns<'_, f32, 3>,
+    radii: &[f32],
+    center: Vector<f32, 3>,
+    radius: f32,
+) -> (usize, usize) {
+    use core::arch::x86_64::*;
+    let [x, y, z] = cols.map(|c| c.as_chunks::<8>().0);
+    let [cx, cy, cz] = center.0.map(|v| _mm256_set1_ps(v));
+    let cr = _mm256_set1_ps(radius);
+    let blocks = radii.as_chunks::<8>().0;
+    // SAFETY: each array contains eight initialized floats. No alignment required.
+    let load = |a: &[f32; 8]| unsafe { _mm256_loadu_ps(a.as_ptr()) };
+    let square = |v| _mm256_mul_ps(v, v);
+    let mut hits = 0;
+    for (i, rs) in blocks.iter().enumerate() {
+        let dx = square(_mm256_sub_ps(load(&x[i]), cx));
+        let dy = square(_mm256_sub_ps(load(&y[i]), cy));
+        let dz = square(_mm256_sub_ps(load(&z[i]), cz));
+        let d2 = _mm256_add_ps(_mm256_add_ps(dx, dy), dz);
+        let r2 = square(_mm256_add_ps(load(rs), cr));
+        let mask = _mm256_cmp_ps::<_CMP_LE_OQ>(d2, r2);
+        hits += _mm256_movemask_ps(mask).count_ones() as usize;
+    }
+    (blocks.len() * 8, hits)
+}

@@ -270,6 +270,8 @@ dependencies = [
  "bevy_ecs",
  "bytemuck",
  "cornerstone-math",
+ "ecs",
+ "hecs",
 ]
 
 [[package]]
@@ -331,6 +333,21 @@ name = "downcast-rs"
 version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0eaaf739237e9374ec2c82fa543bf1f14f3fad8554753bdd263482de7ade9c3"
+
+[[package]]
+name = "ecs"
+version = "0.1.0"
+dependencies = [
+ "ecs-derive",
+]
+
+[[package]]
+name = "ecs-derive"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "equivalent"
@@ -464,6 +481,17 @@ dependencies = [
  "hash32",
  "portable-atomic",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "hecs"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48e3c283d70aecdae2f79a215b362512c0f3ae0d03b61b9eb44f833e553c4a61"
+dependencies = [
+ "foldhash",
+ "hashbrown 0.17.2",
+ "spin",
 ]
 
 [[package]]

@@ -1,0 +1,4 @@
+population,operation,ecs,bevy_ecs,hecs
+16384,soa_1_tables,0.300,0.580,0.289
+16384,soa_64_tables,0.559,1.122,1.485
+16384,soa_512_tables,2.463,5.517,9.850

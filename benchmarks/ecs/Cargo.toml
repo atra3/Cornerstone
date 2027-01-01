@@ -3,11 +3,33 @@ name = "cornerstone-ecs-bench"
 edition = "2024"
 version = "0.1.0"
 publish = false
+default-run = "cornerstone-ecs-bench"
 
-# Keep the Bevy experiment and its dependencies outside the engine workspace.
+# Keep the ECS comparison and its dependencies outside the engine workspace.
 [workspace]
 
+[features]
+default = ["math"]
+math = ["dep:cornerstone-math", "dep:bytemuck"]
+
+[[bin]]
+name = "cornerstone-ecs-bench"
+path = "src/main.rs"
+required-features = ["math"]
+
+[[bin]]
+name = "kernel"
+path = "src/bin/kernel.rs"
+required-features = ["math"]
+
 [dependencies]
-cornerstone-math = { path = "../../crates/math" }
+cornerstone-math = { path = "../../crates/math", optional = true }
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
-bytemuck = { version = "1.25", features = ["derive"] }
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
+hecs = "0.11.4"
+ecs = { path = "../../crates/ecs" }
+
+[[bin]]
+name = "workloads"
+path = "src/bin/workloads.rs"
+required-features = ["math"]

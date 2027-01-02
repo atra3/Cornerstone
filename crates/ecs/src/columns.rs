@@ -122,3 +122,24 @@ impl<T: Copy + 'static, const N: usize, C: Split<T, N>> Columns<C> for Fields<T,
         }
     }
 }
+
+/// Opt-in publication for dense storage. Replace all rows with independent
+/// values in source order, reusing previously allocated storage.
+pub trait SnapshotColumns: Send + Sync {
+    fn copy_rows_from(&mut self, source: &Self);
+}
+
+impl<T: Copy + Send + Sync> SnapshotColumns for Vec<T> {
+    fn copy_rows_from(&mut self, source: &Self) {
+        self.clear();
+        self.extend_from_slice(source);
+    }
+}
+
+impl<T: Copy + Send + Sync, const N: usize> SnapshotColumns for Fields<T, N> {
+    fn copy_rows_from(&mut self, source: &Self) {
+        for (dst, src) in self.0.iter_mut().zip(&source.0) {
+            dst.copy_rows_from(src);
+        }
+    }
+}

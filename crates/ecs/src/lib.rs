@@ -3,7 +3,9 @@
 mod batch;
 mod columns;
 mod group;
+mod snapshot;
 pub use group::Group;
+pub use snapshot::{SnapshotLayout, SnapshotQuery, WorldSnapshot};
 mod query;
 pub use columns::*;
 pub use ecs_derive::Component;

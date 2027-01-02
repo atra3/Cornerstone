@@ -183,3 +183,62 @@ Use separate components when membership must vary independently. In
 particular, keep position, velocity and collider separate for overlapping
 dense queries. `packed` also works on a single ordinary sparse component.
 Its packed row `i` maps to `table[rows[i]]`. Use `each` for mixed joins.
+
+
+## Selective world snapshots
+
+Capture selected dense columns into caller-owned buffers. Sparse components stay in the live world. Snapshot queries support one to six shared component references and return read-only batches directly.
+
+```rust
+use ecs::{Component, SnapshotLayout, World, WorldSnapshot};
+
+#[derive(Component, Clone, Copy)]
+struct Mesh(u32);
+#[derive(Component)]
+struct Inventory(Vec<String>);
+
+let mut world = World::new();
+let actor = world.spawn((Mesh(7), Inventory(Vec::new())));
+let layout = SnapshotLayout::new().include::<Mesh>();
+let mut frame = WorldSnapshot::new();
+
+world.snapshot_into(&layout, &mut frame);
+world.set(actor, Mesh(8)).unwrap();
+
+let mut visible = Vec::new();
+frame.query::<(&Mesh,)>().batches(|ids, meshes| {
+    visible.extend(ids.iter().zip(meshes).map(|(&id, mesh)| (id, mesh.0)));
+});
+assert_eq!(visible, [(actor, 7)]);
+```
+
+A layout selects a **union** of component types. A table containing only a camera can contribute alongside a table of meshes. Each contributing table supplies its IDs once, plus the selected columns in the same row order. A query requires **all** requested types in a table. Omitted types produce no matching batches. Rows can move between publications, so keep entity IDs for cross-frame identity.
+
+Selected ordinary components require `Copy + Send + Sync`. Unselected components can own thread-local data. Split numerical components use `Fields<S, N>` and copy each scalar slice separately. The caller owns each destination and can refill it after readers release it. The first capture allocates storage. Repeating the layout reuses capacity until a column grows beyond it. Changing the layout drops excluded columns.
+
+A copied handle still refers to an external resource. The caller must keep referenced assets alive while readers or GPU work need them. The snapshot owns the captured values and has no borrow of the world.
+
+### Run from the workspace root
+
+```sh
+cargo run --locked --release -p ecs --example render_snapshot
+cargo bench --locked -p ecs --bench snapshots
+```
+
+The CPU example moves one entity in a 10,000-object scene for 120 ticks. A producer, a pending slot and a consumer each own one buffer. The mutex protects the swap. The consumer checks visibility outside the lock and may skip superseded ticks. Its final tick must be 120. This latest-state policy works for complete snapshots. One-shot events that must reach the renderer need separate delivery.
+
+### Benchmark baseline
+
+The benchmark runs on one thread. It checks visibility counts and checksums against the live world, then reports operation times in nanoseconds. Each case warms up for 12 iterations and records 201 samples. Snapshot cases rotate through three caller-owned buffers. The combined case times copying and culling together. The benchmark excludes handoff, GPU work and world construction.
+
+The scene uses two tables and an orthographic view with 11% visibility. Each selected row has an 8-byte entity ID, a 64-byte transform, four scalar bounds columns and two 4-byte handles. Copying all components adds 64 bytes of simulated gameplay data and a zero-sized marker on one table. Both captures exclude the entity allocator and mutable world bookkeeping.
+
+One release run on a shared Linux x86-64 Xeon Platinum 8370C VM with rustc 1.95.0 produced these timings in **milliseconds**, shown as median / p95. The VM showed substantial scheduling variation. Recheck on target hardware before setting budgets.
+
+| Operation | 10,000 entities | 100,000 entities |
+|---|---:|---:|
+| Live cull | 0.009 / 0.009 | 0.179 / 0.384 |
+| All columns copied | 0.105 / 0.299 | 2.365 / 3.189 |
+| Selected columns copied | 0.059 / 0.160 | 1.166 / 1.864 |
+| Snapshot cull | 0.012 / 0.019 | 0.210 / 0.457 |
+| Selected copy and cull | 0.074 / 0.202 | 1.644 / 2.607 |

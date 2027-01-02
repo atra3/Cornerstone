@@ -5,3 +5,7 @@ version = "0.1.0"
 
 [dependencies]
 ecs-derive = { path = "../ecs-derive" }
+
+[[bench]]
+name = "snapshots"
+harness = false

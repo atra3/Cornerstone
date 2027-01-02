@@ -33,3 +33,13 @@ See [how Cornerstone would use the proposed ECS](ECS_EXAMPLES.md).
 | Wall | Position, collider |
 
 In the same world, borrow position and velocity columns to move the actor and projectile. Then borrow position and collider columns to read the updated actor and the stationary wall. Adding a sparse status to the actor must preserve both dense layouts.
+
+## Selective snapshots
+
+The [dense snapshot implementation and benchmark](crates/ecs/README.md#selective-world-snapshots) exercise this part of the proposed ECS.
+
+- Let the caller reuse a layout and independently owned destinations with `World::snapshot_into`. Capture the union of selected component types and omit tables with no matches.
+- Preserve entity generations, aligned dense slices and split scalar columns. Use the same read-only batch queries on a live world and a snapshot. A published snapshot must remain readable after the world changes or drops.
+- Keep threading, publication, buffer counts and GPU resource lifetimes outside the ECS.
+
+**Future optimization only.** The baseline copies every selected column on each capture. If profiling justifies versioned columns, compare each source column with the version last written into that specific destination. A rotating buffer can lag by multiple ticks. Invalidate reuse when the source world, table identity, membership or row order changes, including swap removal and entity slot reuse. Verify incremental copies against full captures under churn and skipped publications.

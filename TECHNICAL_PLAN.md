@@ -4,6 +4,25 @@ Cornerstone is a Rust engine and Vulkan renderer for a third-person action RPG. 
 
 **Current status.** The [workspace](Cargo.toml) contains math, the custom ECS and its derive crate. The [threaded CPU example](crates/ecs/examples/render_snapshot.rs) demonstrates selective snapshots and visibility checks. The application loop, Vulkan renderer and playable scenes below are planned.
 
+## Renderer terminology
+
+| Term | Meaning |
+| --- | --- |
+| ECS snapshot | A read-only copy of selected entity component system data from one simulation tick. |
+| `Model` | A reusable resource containing a mesh, a composition of child models or level-of-detail (LOD) alternatives. |
+| `Surface` | A range of indexed geometry paired with a material. A mesh contains one or more surfaces. |
+| `Instance` | A child model and its transform relative to its parent. |
+| `Renderable` | The ECS component that selects an entity’s root model. The entity supplies its world transform separately. |
+| `FrameObject` | A root placement for this frame, with a world transform and an optional offset into the animation pose buffer. |
+| `View` | Read-only camera or shadow inputs. Its matrices, viewport and frustum determine projection and culling. |
+| Pass | A rendering operation for a view, such as writing shadow depth or drawing opaque surfaces. |
+| `Frame` | Renderer-owned storage for one redraw. Views share object and joint buffers. Each view has separate group membership and a blended list. |
+| `DrawTable` | A persistent table of opaque and alpha-masked draws for one pass, ordered by pipeline, material and geometry. |
+| `DrawEntry` | One potential instanced draw. It identifies a surface, its transform relative to the root and its draw group. |
+| `DrawGroup` | A set of entries that always draw the same placements. Their surfaces and local transforms can differ. |
+| `Visibility` | The renderer’s result for one view and pass. It holds visible object indices and a range into those indices for each draw group. That range is the group’s **instance span**. |
+| Blended draw list | Transparent items sorted back to front for the current view. |
+
 ## Stack and first target
 
 | Area | Choice |
@@ -21,11 +40,11 @@ The window and Vulkan versions are starting pins. Resolve them together on stabl
 | Source | Cornerstone design |
 | --- | --- |
 | Fdnany engine | Preserve the scene hierarchy and resolve parent transforms before children. Keep a CPU-side asset preparation stage and an explicit GPU upload stage. |
-| Fdnany renderer | Preserve the idea behind its render matrix. Keep renderable membership in the scene and derive a visible draw list for each view and pass. Keep camera, material, and object data at their respective update frequencies. Retain axis and transform debug drawing. |
+| Fdnany renderer | Preserve material and geometry ordering in a persistent `DrawTable` per pass. Compute visible instance membership per view. Keep camera, material, and object data at their respective update frequencies. Retain axis and transform debug drawing. |
 | JARPG engine | Carry forward fixed-size typed math and the typed frame handoff between gameplay and drawing. |
 | JARPG renderer | Use shared geometry buffers with mesh ranges. Keep GPU work and resource reuse tied to explicit completion. Reuse the ideas from the legacy Vulkan harness through Vulkano's resource APIs. |
 
-[Fdnany render matrix](../Fdnany/JEngine/JEngineLib/World.cpp) · [Fdnany asset staging](../Fdnany/JEngine/JEngineLib/ResourceManagement.cpp) · [JARPG frame handoff](../jarpg/jgl/include/jgl/frame_data.hpp) · [JARPG buffer views](../jarpg/core_old/include/graphics/buffer.h)
+[Fdnany draw grouping](../Fdnany/JEngine/JEngineLib/World.cpp) · [Fdnany asset staging](../Fdnany/JEngine/JEngineLib/ResourceManagement.cpp) · [JARPG frame handoff](../jarpg/jgl/include/jgl/frame_data.hpp) · [JARPG buffer views](../jarpg/core_old/include/graphics/buffer.h)
 
 ## 1. Math and numerical storage
 
@@ -92,7 +111,7 @@ Run `cargo test --workspace --locked` in debug and release with and without `--n
 | [`ecs`](crates/ecs) and [`ecs-derive`](crates/ecs-derive) | Implemented. Standalone storage, typed queries, component derives and selective snapshots. The caller supplies scheduling and buffers. |
 | `cornerstone-frame` | Planned. API-neutral mesh and material handles, view data, borrowed instance and light batches, and debug primitives. Depends on math. |
 | `cornerstone-engine` | Planned. Owns the ECS world, fixed ticks, hierarchy, gameplay, CPU assets and snapshot exchange. Its integration code adapts snapshot queries to frame types. Depends on ECS, math and frame. |
-| `cornerstone-render` | Planned. Owns visibility, draw lists, passes, GPU resources, Vulkano recording and presentation. Depends on math and frame. |
+| `cornerstone-render` | Planned. Owns the `DrawTable` for each pass, per-view visibility, blended draw lists, GPU resources, Vulkano recording and presentation. Depends on math and frame. |
 | `cornerstone-app` | Planned. Owns the winit event loop, input routing, window lifecycle, thread coordination and demo selection. |
 
 ### Why publish before culling?
@@ -161,7 +180,7 @@ Simulation owns writable buffer     Pending buffer      Reader owns stable buffe
 update → capture tick N       ⇄    latest complete   ⇄    query → cull → prepare
 ```
 
-- Publish the tick number and snapshot together. Exchange buffer ownership under a short lock. Copying and culling run outside it. The producer can replace an unread pending tick while the reader holds its own buffer.
+- Publish the tick number, snapshot and any per-entity animation palettes together. Exchange buffer ownership under a short lock. Copying and culling run outside it. The producer can replace an unread pending tick while the reader holds its own buffer.
 - The example waits for a newer tick. The planned redraw loop can reuse the current snapshot when no tick has completed and take the newest complete one when several are pending. Deliver one-shot events that must survive skipped ticks separately. A synchronized two-buffer mode can serve as a comparison for latency and debugging.
 - Start with resolved tick poses. For interpolation, consider publishing the previous and current local poses together for moving objects. This preserves consecutive samples when the reader skips publications. Reset history for spawns, teleports and reparenting. Resolve the presented hierarchy, camera and conservative bounds consistently. Keep collision and hit detection on fixed ticks. Measure camera and input latency before enabling interpolation by default.
 
@@ -199,28 +218,33 @@ The [CPU baseline](crates/ecs/README.md#benchmark-baseline) measured 1.166 ms me
 
 ### Resources, instances, views and passes
 
-Keep the renderer usable from a model viewer or procedural scene without constructing an ECS world. The engine integration layer translates read-only snapshot queries into the same borrowed batches that other scene producers can supply. Keep ECS component wrappers and entity-to-object ID mapping in this layer. Pass aligned slices of transforms, bounds and typed handles through `cornerstone-frame`. The following flow is the planned Vulkan integration. The existing example stops at CPU visibility and a checksum.
+Keep the renderer usable from a model viewer or procedural scene without constructing an ECS world. The engine integration layer translates read-only snapshot queries into the same borrowed batches that other scene producers can supply. Keep ECS component wrappers and entity IDs in this layer. Through `cornerstone-frame`, lend aligned bounds columns and a row accessor for the typed model handle, world transform and optional pose slice. The renderer assigns frame-local object indices. The following flow is the planned Vulkan integration. The existing example stops at CPU visibility and a checksum.
 
 ```text
 ECS snapshot → engine adapter ─┐
-Terrain and vegetation arrays ─┼→ borrowed batches → per-view culling → draw lists
-Debug geometry and effects ────┘                                        ↓
-                                                          sort → record → submit
+Terrain and vegetation arrays ─┼→ collect → finish visibility → record → submit → present
+Debug geometry and effects ────┘     ↑                            ↑
+                                    views                 persistent DrawTable
 ```
 
 - **Resources** have lifetimes across frames. The asset system prepares CPU meshes, textures and material descriptions. The renderer resolves typed handles to shared geometry ranges, GPU images, pipelines and compatible bindings. Keep Vulkan objects out of gameplay components.
 - **Instances** place resources in the world. One enemy can supply body, armour and weapon instances. Terrain patches, grass and individual sparks can come from specialized arrays. Give an emitter or interactive tree an entity when it needs gameplay identity.
-- **Views** supply camera transforms, projection and view-specific visibility. Gameplay can hide an object globally. An object outside the main camera can still cast a shadow. Keep visibility and LOD decisions local to each view.
-- **Passes** consume the resulting draw lists. Start with explicit Rust functions for opaque drawing and the debug overlay. Consider a frame graph when shadow, lighting and post-processing dependencies justify automatic resource scheduling.
+- **Views** supply camera or shadow transforms, projection, viewport and frustum. Gameplay can hide an object globally. An object outside the main camera can still cast a shadow. Keep visibility and LOD decisions local to each view.
+- **Passes** use per-view `Visibility` to select entries in the `DrawTable`. Build each table when models load, ordering opaque and alpha-masked entries by pipeline, material and geometry. Keep blended items in a separate per-view list. Start with explicit Rust functions for opaque drawing and the debug overlay. Consider a frame graph when shadow, lighting and post-processing dependencies justify automatic resource scheduling.
 
 ### Preparing and submitting a frame
 
-1. **Borrow and cull.** Establish the views first. For each instance batch, test the borrowed world-space bounds directly against each relevant frustum. Reuse the four SoA columns for sphere centers and radii. Avoid a second full-scene copy. For the initial tick-pose path, only visible instances need transform conversion and object uploads.
-2. **Prepare object data.** Write shader-compatible transforms and parameters into renderer-owned frame storage while the slices are valid. Apply `to_shader_columns` at this boundary. Build compact draw items containing pipeline and material IDs, a mesh range, an object index and depth. Finish any workers borrowing the batch before releasing it. Recording and GPU execution can then proceed independently of the snapshot.
-3. **Sort and record.** Sort draw items independently of ECS rows. Start with direct indexed opaque draws ordered by pipeline, material bindings and shared geometry buffers. Consider coarse depth buckets if overdraw dominates. Later, sort conventional alpha blending back to front. Cache the last bound state locally to each command buffer.
-4. **Bind by update frequency.** Supply a view buffer per camera, cache material descriptors by resource identity and compatible layout, and index a per-frame object storage buffer with a small push constant. Validate shader layout, winding and reversed depth with a known transformed mesh.
-5. **Stage and retire resources.** CPU workers publish prepared assets through a bounded queue. Begin with graphics-queue uploads from staging to device-local storage. Use shared vertex and index allocations with explicit mesh ranges. Show a placeholder until upload completion. Keep handle resolution valid for retained snapshots and defer recycling replaced resources until their last GPU use completes.
-6. **Profile the fixed terrain path.** Record visible and culled counts per view, draws, binds, uploaded bytes, CPU culling, sorting and recording times, and GPU pass timings separately from snapshot publication. If recording dominates, instance compatible repeated meshes first. Evaluate persistent GPU slots for mostly static scenes and multi-draw indirect for remaining submission costs only after measuring the baseline and checking device support.
+The [renderer walkthrough](RENDERER_APPROACH.md#from-snapshot-to-presentation) traces a camera and shadow view through the same frame.
+
+1. **Begin the frame.** Take the latest complete publication or reuse the previous one. Build read-only views from its camera and lights. Acquire a presentation image for the redraw, use a completed frame slot and clear its working arrays. Keep model data, group numbering and draw tables consistent for the frame.
+2. **Collect visible objects.** For each borrowed batch, the renderer tests the four sphere columns against each view’s frustum. Read a root’s placement only if it passes at least one test. Append one `FrameObject` and its optional joint matrices to frame storage. For each matching view, select LOD branches, append the object index once per selected pass and group, and collect blended surfaces separately. Finish any workers borrowing a batch before its callback returns. After all batches, the engine can release the snapshot.
+3. **Finish visibility.** Pack each pass’s group members into `Visibility.object_indices` and store one range per group in `Visibility.spans`. Sort each view’s conventional alpha-blended items back to front across producers and materials.
+4. **Record draws.** Convert transforms with `to_shader_columns` when staging frame data. Bind the view and the pass’s packed indices. Walk the persistent `DrawTable` in order, skipping empty spans. Each remaining entry issues one indexed draw using the span’s start and length as first instance and instance count. Record shadow passes before their consumers and camera opaque and masked draws before blended draws. Cache material descriptors by resource identity and compatible layout, and track bound state locally to each command buffer.
+5. **Submit and present.** Submit the recorded commands and queue presentation. Reuse a frame slot only after GPU completion. Track swapchain image availability independently. Retained snapshots and in-flight GPU work must both keep referenced resource versions alive.
+
+Start with graphics-queue uploads from staging to device-local storage. CPU workers publish prepared assets through a bounded queue. Use shared vertex and index allocations with explicit mesh ranges. Show a placeholder until upload completion.
+
+Validate shader layout, winding and reversed depth with a known transformed mesh. On the fixed terrain path, profile culling, index packing, blended sorting, uploads, recording, draw and bind counts, and GPU pass timings separately from snapshot publication. Evaluate persistent GPU slots and multi-draw indirect after measuring the baseline and checking device support.
 
 [Khronos pipeline guidance](https://docs.vulkan.org/guide/latest/common_pitfalls.html) · [Descriptor and buffer management](https://docs.vulkan.org/samples/latest/samples/performance/descriptor_management/README.html) · [Multi-draw indirect](https://docs.vulkan.org/samples/latest/samples/performance/multi_draw_indirect/README.html)
 
@@ -230,7 +254,7 @@ Debug geometry and effects ────┘                                      
 | --- | --- |
 | **M0 — Math, ECS and build baseline** | A clean Windows clone builds the workspace. Verify dense and sparse queries, split views and snapshot isolation. Reproduce the threaded example and record the snapshot baseline. Scalar matrix and transform fixtures pass. Every available SIMD width matches the reference for both float precisions, including tails. Record bulk and conversion benchmarks separately. |
 | **M1 — First Vulkan frame** | winit launches the app and Vulkano draws an indexed primitive with depth from a standalone instance batch. A known transformed mesh confirms shader layout, winding, and projection. Resize, minimize/restore, and close pass a validation-layer smoke test. |
-| **M2 — Engine and renderer integration** | Render an animated hierarchy from ECS snapshots alongside procedural terrain supplied directly as batches. Verify matching visibility across live and captured data, independent tick and redraw rates, and safe buffer reuse. Profile culling, sorted draws, uploads, debug geometry and presentation latency on the fixed camera path with validation disabled. |
+| **M2 — Engine and renderer integration** | Render an animated hierarchy from ECS snapshots alongside procedural terrain supplied directly as batches. Verify matching visibility across live and captured data, independent tick and redraw rates, and safe buffer reuse. Profile culling, `DrawTable` traversal, uploads, debug geometry and presentation latency on the fixed camera path with validation disabled. |
 | **M3 — Playable combat room** | The player can move, dodge, land a timed attack, take damage, defeat one enemy, and restart. Headless tests cover input edges across catch-up ticks, parent-child transforms, attack window boundaries, and single-hit rules. Use the same snapshot exchange and draw path as the terrain demo. Verify combat outcomes across redraw rates and skipped publications. Measure complete ticks and input latency on the scripted encounter. |
 
 Use `cargo fmt --check`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace --locked` in CI. Run the GPU smoke checks on a known Vulkan machine and keep the hardware, driver, resolution, and camera path with each performance baseline. Record CPU and GPU frame times separately. Set performance targets after collecting the first baseline.
